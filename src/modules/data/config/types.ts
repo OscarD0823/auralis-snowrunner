@@ -1,4 +1,5 @@
 import type { IResettable } from '@src/types'
+import type { MenuAnchor, RuntimeHotkeys } from '@modules/runtime/types'
 import type { BuildType, Lang } from './enums'
 
 /** Интерфейс конфигурации программы. */
@@ -32,6 +33,11 @@ export interface IConfig {
 
 	/** Imágenes elegidas por el usuario para vehículos sin carátula oficial. */
 	customImages: Record<string, string>
+
+	/** Conectar con SnowRunner cuando aparece su ventana. */
+	runtimeAutoConnect: boolean
+	runtimeMenuAnchor: MenuAnchor
+	runtimeHotkeys: RuntimeHotkeys
 }
 
 /** Работа с конфигурацией программы. [main] */

@@ -10,6 +10,7 @@ Requisitos: Windows x64, Node.js 22 o una versión compatible y npm.
 git clone https://github.com/OscarD0823/auralis-snowrunner.git
 cd snowrunner
 npm ci
+npm run runtime:prepare
 npm run check
 npm start
 ```
@@ -36,6 +37,8 @@ Los avisos legales permanecen en la raíz: [LICENSE](../LICENSE), [NOTICE.md](..
 npm run check
 npm run lint
 npm test
+npm run test:runtime
+npm run runtime:check
 node scripts/check-docs.mjs
 ```
 
@@ -52,6 +55,12 @@ Revisa también las carátulas representativas y los formatos no compatibles. La
 El comprobador de documentación valida enlaces locales, imágenes, índices de versiones y la versión documental, sin instalar dependencias. Se ejecuta también en GitHub Actions para cambios de documentación.
 
 ## Compilar y publicar
+
+La conexión en vivo usa un componente nativo independiente basado en el commit `cbf396cb3f1f0f77ac7e3c72815cf90c7ff8a435` de [SnowRunner Tools Menu](https://github.com/hrobarikt/snowrunner-toolsmenu). `npm run runtime:prepare` aplica [el cambio de Cargas](../native/srtm-cargo.patch) en una copia, compila con Visual Studio Build Tools y CMake y prepara `.runtime-tools`. `npm run package` lo ejecuta también. `SNOWRUNNER_RUNTIME_SOURCE` permite usar un checkout local en ese mismo commit. La distribución incluye el código del componente con el cambio aplicado.
+
+Studio prepara Cargas a partir de los scripts que ya forman parte del `initial.pak` local. Comprueba las huellas del ejecutable y los tres paquetes de scripts antes de reemplazar el módulo que comunica la zona de carga temporal con el juego. Los archivos del juego quedan fuera del instalador.
+
+El instalador contiene el ejecutable y la DLL independientes, GPL-3.0, su licencia y `source.zip` con las fuentes completas. Un manifiesto conserva el commit y los SHA-256. No copies código del componente dentro del editor MIT ni retires sus fuentes de la distribución. Las pruebas de protocolo y ciclo de conexión no requieren el juego; validar reparación, repostaje y carga exige una partida real.
 
 El icono procede de un maestro transparente propio, no de archivos del juego. `npm run icons:generate` exporta PNG/ICO y `npm run test:icons` valida los recursos; no es necesario Python ni una clave de API. Consulta el [diseño y prompt](icon-artwork.md).
 

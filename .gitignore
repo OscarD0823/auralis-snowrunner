@@ -99,3 +99,6 @@ dist
 artifacts/
 .snowrunner-data/
 .reference-snowrunner-next/
+.local/
+.runtime-tools/
+.initial-cache-inspect.txt

@@ -30,6 +30,9 @@ jobs:
       - name: Validar actualizaciones opcionales
         run: npm run test:updates
 
+      - name: Validar la conexión con la partida
+        run: npm run test:runtime
+
       - name: Validar iconos de vehículos
         run: npm run test:icons
 
@@ -38,6 +41,9 @@ jobs:
 
       - name: Crear instalador
         run: npm run make
+
+      - name: Verificar el instalador y las fuentes del módulo nativo
+        run: node scripts/test-distribution.mjs
 
       - name: Validar iconos incrustados y recurso de ventana
         run: node scripts/test-packaged-icons.mjs
@@ -50,6 +56,7 @@ jobs:
         with:
           name: Auralis SnowRunner Studio ${{ github.ref_name }} · BETA
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             out/make/squirrel.windows/x64/Auralis SnowRunner Studio Setup.exe
             out/make/squirrel.windows/x64/*.nupkg

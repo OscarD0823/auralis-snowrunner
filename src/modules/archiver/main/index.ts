@@ -5,6 +5,7 @@ import { CONFIG_TOKEN, DIRS_TOKEN, FILES_TOKEN, LOADING_TOKEN, MESSAGES_TOKEN, M
 import { ARCHIVE_LOCALIZATION } from '../localization'
 import type { IMainArchiver } from '../types'
 import { ZipArchive } from './archiver'
+import { RUNTIME_TOKEN } from '@utilities/di/main/tokens'
 import type { ISystemArchiver } from './archiver/types'
 
 /** Работа с архивами. [main] */
@@ -26,6 +27,7 @@ export class Archive implements IMainArchiver {
 	isInitialUnpacking?: Promise<void>
 
 	async update(dir: IDir, archive: IFile) {
+		await di.resolve(RUNTIME_TOKEN).assertGameClosed()
 		const marker = dir.file('edited')
 
 		await marker.make()

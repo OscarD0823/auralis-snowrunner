@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { execFileSync } from 'node:child_process'
 
 const _dirname = dirname(fileURLToPath(import.meta.url))
 const version = JSON.parse(String(readFileSync(join(_dirname, '../../package.json')))).version
@@ -25,13 +26,19 @@ class ForgeConfig {
 		return {
 			outDir: process.env.SNOWRUNNER_BUILD_OUT || 'out',
 			packagerConfig: {
+				extraResource: [join(_dirname, '../../.runtime-tools')],
 				overwrite: true,
 				executableName: 'Auralis SnowRunner Studio',
 				icon: '.vite/favicon.ico',
 				appBundleId: 'com.oscard0823.snowrunnerstudio',
-				// El plugin de Vite solo necesita copiar su salida compilada.
-				// Así no entran fuentes, datos temporales ni builds anteriores.
-				ignore: file => Boolean(file) && !file.startsWith('/.vite')
+				// Only compiled application assets belong in the distribution.
+				// Test screenshots, diagnostics and extracted game assets also live
+				// under .vite, and must never be shipped with the editor.
+				ignore: file => {
+					const path = file.replaceAll('\\', '/')
+					if (!path || path === '/package.json' || path === '/.vite') return false
+					return !/^\/\.vite\/(?:build(?:\/|$)|renderer(?:\/|$)|(?:favicon\.ico|README\.md|LICENSE|NOTICE\.md|PRIVACY\.md|THIRD_PARTY_NOTICES\.md)$)/.test(path)
+				}
 			},
 			makers: [
 				{
@@ -64,6 +71,7 @@ class ForgeConfig {
 			],
 			hooks: {
 				async prePackage() {
+					execFileSync(process.execPath, [join(_dirname, '../../scripts/prepare-runtime.mjs')], { stdio: 'inherit', windowsHide: true })
 					console.info('Change version')
 					await rm(join(_dirname, '../../.vite/renderer/src/renderer/pages/images'), { recursive: true, force: true })
 

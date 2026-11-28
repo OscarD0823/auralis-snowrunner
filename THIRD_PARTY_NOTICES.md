@@ -1,3 +1,18 @@
+# SnowRunner Tools Menu (independent native component)
+
+The live-session feature starts the independent executables and communicates
+with the public local IPC of
+[hrobarikt/snowrunner-toolsmenu](https://github.com/hrobarikt/snowrunner-toolsmenu),
+base commit `cbf396cb3f1f0f77ac7e3c72815cf90c7ff8a435`, licensed under GPL-3.0.
+Studio's [cargo shortcut patch](native/srtm-cargo.patch) uses the same license.
+No native code from that component is linked into the MIT editor.
+
+The installed `resources/.runtime-tools/` directory includes `LICENSE.txt`
+with the component's full license, `source.zip` with its complete corresponding
+source and build instructions, and `manifest.json` with the source commit and
+binary SHA-256 hashes. Its source archive also retains all upstream notices for
+its dependencies. This independent component is not relicensed under MIT.
+
 # CombineXMesh format reader
 
 The TypeScript CombineXMesh parser is adapted from

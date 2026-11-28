@@ -6,6 +6,7 @@ import { CHECKS_TOKEN, CONFIG_MANAGER_TOKEN, CONFIG_TOKEN, DLC_TOKEN, EDITED_TOK
 import { app } from 'electron'
 import { BaseProgram } from './base-program'
 import { MAIN_LOCALIZATION } from './localization'
+import { APP_TOKEN, RUNTIME_TOKEN } from '@utilities/di/main/tokens'
 
 import '@modules/epf/main'
 import '@modules/updates/main'
@@ -30,6 +31,20 @@ export class Program extends BaseProgram {
 		const loading = di.resolve(LOADING_TOKEN)
 		const windows = di.resolve(WINDOWS_TOKEN)
 		const config = di.resolve(CONFIG_TOKEN)
+		const runtime = di.resolve(RUNTIME_TOKEN)
+		runtime.start()
+
+		// Persist first, then restart once so the extracted workspace is placed
+		// beside the detected game, just like manual installation selection.
+		if (!config.initialPath || !await di.resolve(FILES_TOKEN).initial.exists()) {
+			const detected = await runtime.detectInstallation()
+			if (detected) {
+				config.initialPath = detected
+				await di.resolve(CONFIG_MANAGER_TOKEN).save()
+				di.resolve(APP_TOKEN).reload()
+				return
+			}
+		}
 
 		loading.init(undefined, 6, true)
 		await windows.openWindow(ProgramWindow.general)
@@ -78,6 +93,7 @@ export class Program extends BaseProgram {
 	}
 
 	protected async beforeQuit() {
+		await di.resolve(RUNTIME_TOKEN).stop().catch(error => console.warn('No se pudo retirar la conexión de SnowRunner:', error))
 		const quitParams = di.resolve(QUIT_PARAMS_TOKEN)
 
 		if (!quitParams.saveJSONs) {

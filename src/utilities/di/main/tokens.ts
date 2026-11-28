@@ -20,9 +20,12 @@ import type { IMainPathsManager, IPaths } from '@modules/paths/types'
 import type { IQuitParams } from '@modules/quit-params/types'
 import type { IMainSystem } from '@modules/system/types'
 import type { IMainUpdates } from '@modules/updates/types'
+import type { IMainRuntime } from '@modules/runtime/types'
 import type { IMainWindows } from '@modules/windows/types'
 import type { ConstructorOf } from '../container'
 import { InjectionToken } from '../token'
+
+export const RUNTIME_TOKEN = new InjectionToken<ConstructorOf<IMainRuntime>>('IMainRuntime')
 
 /** {@link IEnv} */
 export const ENV_TOKEN = new InjectionToken<ConstructorOf<IEnv>>('IEnv')

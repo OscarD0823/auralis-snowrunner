@@ -12,6 +12,7 @@ async function hash(stream){const h=createHash('sha256');for await(const chunk o
 async function files(directory){const result=[];for(const entry of await readdir(directory,{withFileTypes:true})){const path=join(directory,entry.name);if(entry.isDirectory())result.push(...await files(path));else if(entry.isFile())result.push(path);else throw new Error('Unexpected link in distribution: '+path)}return result}
 const portable=new Map()
 for(const file of await files(appRoot))portable.set(relative(appRoot,file).replaceAll('\\','/'),await hash(createReadStream(file)))
+assert([...portable.keys()].every(name => name === 'package.json' || /^\.vite\/(?:build\/|renderer\/|(?:favicon\.ico|README\.md|LICENSE|NOTICE\.md|PRIVACY\.md|THIRD_PARTY_NOTICES\.md)$)/.test(name)), 'Only application bundles and legal notices may be packaged')
 assert.deepEqual([...portable.keys()].filter(n=>/\.(?:pak|tpl(?:_data)?|pct(?:_mip)?|fbx|dds|tga)$/i.test(n)),[],'Game assets must not be distributed')
 assert.deepEqual([...portable.keys()].filter(n=>/ui-smoke|game-images|game-models/i.test(n)),[],'QA output must not be distributed')
 const renderers=[...portable.keys()].filter(n=>/\.vite\/renderer\/(?:.*\/)?assets\/[^/]+\.js$/.test(n))
@@ -24,8 +25,26 @@ const pkg=join(output,'make/squirrel.windows/x64',releases[1])
 assert.equal(Number(releases[2]),(await stat(pkg)).size)
 assert.equal(releases[0].toLowerCase(),createHash('sha1').update(await readFile(pkg)).digest('hex'))
 const zip=await openPromise(pkg,{lazyEntries:true,strictFileNames:true,validateEntrySizes:true}),seen=new Set()
+const nativeRoot = join(appRoot, '..', '.runtime-tools')
+const nativeFiles = new Map()
+for (const file of await files(nativeRoot)) nativeFiles.set(relative(nativeRoot, file).replaceAll('\\', '/'), await hash(createReadStream(file)))
+assert.deepEqual([...nativeFiles.keys()].sort(), ['LICENSE.txt', 'README.txt', 'manifest.json', 'source.zip', 'srtm-inject.exe', 'srtm.dll'].sort())
+const nativeManifest = JSON.parse(await readFile(join(nativeRoot, 'manifest.json'), 'utf8'))
+assert.equal(nativeManifest.commit, 'cbf396cb3f1f0f77ac7e3c72815cf90c7ff8a435')
+assert.equal(nativeManifest.patchSHA256, await hash(createReadStream(join(root, 'native', 'srtm-cargo.patch'))))
+assert.equal(nativeManifest.license, 'GPL-3.0')
+for (const [name, checksum] of Object.entries(nativeManifest.sha256)) assert.equal(nativeFiles.get(name), checksum, 'Native component checksum mismatch: ' + name)
+const nativeSeen = new Set()
 try {
   for await(const entry of zip.eachEntry()){
+    const nativeMarker = '/resources/.runtime-tools/'
+    const nativeIndex = entry.fileName.indexOf(nativeMarker)
+    if (nativeIndex >= 0 && !entry.fileName.endsWith('/')) {
+      const name = entry.fileName.slice(nativeIndex + nativeMarker.length)
+      assert.equal(await hash(await zip.openReadStreamPromise(entry)), nativeFiles.get(name), 'Installer/native component mismatch: ' + name)
+      nativeSeen.add(name)
+      continue
+    }
     const marker='/resources/app/',index=entry.fileName.indexOf(marker)
     if(index<0||entry.fileName.endsWith('/'))continue
     const name=entry.fileName.slice(index+marker.length)
@@ -33,5 +52,6 @@ try {
   }
 } finally {if(zip.isOpen)zip.close()}
 assert.equal(seen.size,portable.size,'Installer application files missing')
+assert.equal(nativeSeen.size, nativeFiles.size, 'Installer native component or corresponding source missing')
 const appHash=createHash('sha256').update(JSON.stringify([...portable].sort(([a],[b])=>a.localeCompare(b)))).digest('hex')
-console.log(JSON.stringify({version,files:portable.size,appHash,installerMatches:true,noBundledGameAssets:true}))
+console.log(JSON.stringify({version,files:portable.size,nativeFiles:nativeFiles.size,appHash,installerMatches:true,noBundledGameAssets:true,includesNativeSource:true}))

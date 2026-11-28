@@ -5,6 +5,7 @@ import { di, inject } from '@utilities/di/container'
 import { ARCHIVER_TOKEN, DIRS_TOKEN, FILES_TOKEN, MESSAGES_TOKEN } from '@utilities/di/main/tokens'
 import { BACKUP_LOCALIZATION } from '../localization'
 import type { IMainInitialBackup } from '../types'
+import { RUNTIME_TOKEN } from '@utilities/di/main/tokens'
 
 /** Работа с бэкапом initial.pak. [main] */
 export class InitialBackup implements IMainInitialBackup {
@@ -34,6 +35,7 @@ export class InitialBackup implements IMainInitialBackup {
 	}
 
 	async recoverFromIt() {
+		await di.resolve(RUNTIME_TOKEN).assertGameClosed()
 		if (!await this.files.backupInitial.exists()) {
 			return
 		}

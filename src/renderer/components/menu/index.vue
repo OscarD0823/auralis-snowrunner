@@ -21,6 +21,7 @@
       </div>
       <GameBrief />
       <div class="topbar__actions">
+        <RuntimeWorkshop />
         <Tooltip :title="updateTexts.updatesTitle">
           <Button class="topbar-button" type="text" :aria-label="updateTexts.updatesTitle" data-update-open @click="updatesIsOpen = true"><SyncOutlined /></Button>
         </Tooltip>
@@ -88,6 +89,7 @@
 
 <script lang='ts' setup>
 import GameBrief from '@renderer/components/game-brief.vue'
+import RuntimeWorkshop from '@renderer/components/runtime-workshop.vue'
 import Update from '@renderer/pages/general/update/update.vue'
 import { UPDATE_LOCALIZATION as updateTexts } from '@renderer/pages/general/update/localization'
 import { AppstoreAddOutlined, CarOutlined, CloudDownloadOutlined, ContainerOutlined, DashboardOutlined, DatabaseOutlined, EditOutlined, FileOutlined, FolderOpenOutlined, GithubOutlined, InfoCircleOutlined, LinkOutlined, LogoutOutlined, QuestionCircleOutlined, RollbackOutlined, SaveOutlined, SettingOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons-vue'
@@ -404,6 +406,7 @@ function openWhatsNew() {
 
 	&__actions {
 		display: flex;
+		flex: 0 1 620px;
 		align-items: center;
 		gap: 7px;
 		min-width: 0;
@@ -569,7 +572,7 @@ function openWhatsNew() {
 
 .menu {
 	flex: 0 1 auto;
-	min-width: 270px;
+	min-width: 40px;
 	justify-content: flex-end;
 	background: transparent;
 	color: #cbd5e1;

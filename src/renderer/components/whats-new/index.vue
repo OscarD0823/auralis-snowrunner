@@ -35,34 +35,29 @@ const appConstants = di.resolve(APP_CONSTANTS_TOKEN)
 const isOpen = defineModel<boolean>({ required: true })
 const info = computed(() => new LocalizationStrings<string[]>()
 	.es([
-		'Catálogo más rápido y compacto, inspirado en RoadCraft Studio',
-		'Nueva distribución de navegación, idioma, ajustes y ruta del juego',
-		'Mejor cobertura de imágenes para variantes de remolques',
-		'Editor adaptable para trabajar cómodamente en media pantalla'
+		'Herramientas entre el seguimiento de la misión y el freno de mano',
+		'Teletransporte a puntos guardados en la ruta del mapa actual',
+		'Enderezado del camión desde Partida en vivo o con Ctrl + Inicio'
 	])
 	.ru([
-		'Более быстрый и компактный каталог',
-		'Обновлена навигация и отображение пути к игре',
-		'Улучшено отображение изображений прицепов',
-		'Редактор адаптирован для разделённого экрана'
+		'Меню инструментов между целями задания и ручным тормозом',
+		'Телепортация к сохранённым точкам маршрута на текущей карте',
+		'Возврат грузовика на колёса из панели сессии или по Ctrl + Home'
 	])
 	.en([
-		'Faster, more compact catalog inspired by RoadCraft Studio',
-		'Redesigned navigation, language, settings and game path layout',
-		'Improved image coverage for trailer variants',
-		'Responsive editor for comfortable split-screen use'
+		'Tools menu between the mission tracker and handbrake',
+		'Teleport to saved route points on the current map',
+		'Right the truck from the live session panel or with Ctrl + Home'
 	])
 	.de([
-		'Schnellerer und kompakterer Katalog',
-		'Navigation und Anzeige des Spielpfads wurden überarbeitet',
-		'Bessere Bildabdeckung für Anhängervarianten',
-		'Anpassbarer Editor für geteilte Bildschirme'
+		'Werkzeugmenü zwischen Missionszielen und Handbremse',
+		'Teleport zu gespeicherten Wegpunkten auf der aktuellen Karte',
+		'Lkw über das Spielmenü oder mit Strg + Pos1 aufrichten'
 	])
 	.ch([
-		'更快、更紧凑的目录',
-		'重新设计了导航和游戏路径显示',
-		'改进了拖车变体的图片覆盖',
-		'编辑器现已适配分屏使用'
+		'工具菜单位于任务追踪与手刹之间',
+		'传送到当前地图上已保存的路线点',
+		'通过实时游戏面板或 Ctrl + Home 扶正卡车'
 	])
 	.get(config)
 )

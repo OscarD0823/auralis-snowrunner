@@ -17,9 +17,12 @@ import type { IRendererMessages } from '@modules/messages/types'
 import type { IPaths, IRendererPathsManager } from '@modules/paths/types'
 import type { IRendererSystem } from '@modules/system/types'
 import type { IRendererUpdates } from '@modules/updates/types'
+import type { IPublicRuntime } from '@modules/runtime/types'
 import type { IRendererWindows } from '@modules/windows/types'
 import type { ConstructorOf } from '../container'
 import { InjectionToken } from '../token'
+
+export const RUNTIME_TOKEN = new InjectionToken<ConstructorOf<IPublicRuntime>>('IRendererRuntime')
 
 /** {@link IAppConstants} */
 export const APP_CONSTANTS_TOKEN = new InjectionToken<ConstructorOf<IAppConstants>>('IAppConstants')

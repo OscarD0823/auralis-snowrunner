@@ -1,6 +1,8 @@
 import { makeReactive } from '@bridge/main'
 import type { IEnv } from '@modules/env/types'
 import type { IDirs } from '@modules/files/main'
+import { DEFAULT_HOTKEYS } from '@modules/runtime/hotkeys'
+import { DEFAULT_MENU_ANCHOR } from '@modules/runtime/types'
 import type { IMainSystem } from '@modules/system/types'
 import { isNullable } from '@utilities/checks/main'
 import { di, inject } from '@utilities/di/container'
@@ -39,7 +41,10 @@ export class Config implements IMainConfigManager {
 		openWhatsNew: true,
 		checkUpdates: false,
 		optimizeUnpack: false,
-		customImages: {}
+		customImages: {},
+		runtimeAutoConnect: true,
+		runtimeMenuAnchor: DEFAULT_MENU_ANCHOR,
+		runtimeHotkeys: { ...DEFAULT_HOTKEYS }
 	}
 
 	/** Стандартное значение конфигурации в `dev` режиме. */

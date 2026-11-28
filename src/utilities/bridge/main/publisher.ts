@@ -1,4 +1,5 @@
 export async function publishMain() {
+	const { publishRuntime } = await import('@modules/runtime/publisher')
 	const { publishApp } = await import('@modules/app/main/publisher')
 	const { publishArchive } = await import('@modules/archiver/main/publisher')
 	const { publishBackup } = await import('@modules/backup/main/publisher')
@@ -19,6 +20,7 @@ export async function publishMain() {
 	const { publishWindows } = await import('@modules/windows/main/publisher')
 
 	publishApp()
+	publishRuntime()
 	publishPaths()
 	publishSystem()
 	publishArchive()

@@ -27,6 +27,7 @@ class Paths {
 
 	readonly privacy = normalizePath(resolve(this.root, './PRIVACY.md'))
 	readonly notice = normalizePath(resolve(this.root, './NOTICE.md'))
+	readonly thirdPartyNotices = normalizePath(resolve(this.root, './THIRD_PARTY_NOTICES.md'))
 }
 
 export const paths = new Paths()

@@ -36,7 +36,8 @@ export default defineConfig(forgeEnv => {
 					{ src: paths.readme, dest: rootDir },
 					{ src: paths.license, dest: rootDir },
 					{ src: paths.privacy, dest: rootDir },
-					{ src: paths.notice, dest: rootDir }
+					{ src: paths.notice, dest: rootDir },
+					{ src: paths.thirdPartyNotices, dest: rootDir }
 				]
 			})
 		],

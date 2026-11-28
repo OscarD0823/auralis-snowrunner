@@ -5,11 +5,36 @@
 ## Primer inicio
 
 1. Instala **SnowRunner.Studio.Setup.exe** desde la última versión publicada para Windows x64.
-2. Elige el idioma y selecciona la instalación de SnowRunner. El asistente explica cómo localizar `initial.pak`.
+2. Studio intenta detectar la instalación de SnowRunner. Si no la encuentra, elige el idioma y selecciona `initial.pak` con el asistente.
 3. Deja que cargue la biblioteca. Después de una actualización o un mod, usa **Buscar contenido nuevo**.
 4. Cierra el juego y conserva una copia de tu partida antes de guardar modificaciones.
 
 SnowRunner Studio modifica configuraciones XML de `initial.pak`. No incluye SnowRunner ni sustituye su instalación.
+
+## Partida en vivo
+
+1. Abre Studio y SnowRunner, en cualquier orden. Carga una partida individual.
+2. El indicador **Partida en vivo** confirma la conexión. Su panel permite desactivar la conexión automática, volver a conectar o consultar un error.
+3. Selecciona un camión fuera del taller. Pulsa **Inicio / Home** en el juego, o **Abrir herramientas en el juego** desde Studio.
+4. En **HERRAMIENTAS**, usa **Reparar y repostar** para restaurar el vehículo donde se encuentre, sin consumir dinero de la partida.
+5. En Steam `1.907887.SNOW_DLC_19`, cierra el juego y pulsa **Preparar Cargas** en Studio una sola vez. Studio guarda una copia de `initial.pak` junto al archivo antes de habilitar la carga.
+6. Abre la campaña y pulsa **Mayús + Inicio** o **Abrir Cargas en el juego** desde Studio. Engancha un remolque compatible, elige el destino y pulsa **Cargar** en SnowRunner. El juego comprueba los espacios disponibles y sujeta la mercancía como en un almacén.
+
+En **Posición de Herramientas** puedes cambiar dónde aparece el menú. Por defecto, se coloca entre el seguimiento de la misión y el freno de mano. En ventanas de poca altura se coloca arriba en el centro.
+
+Abre **Partida en vivo → Atajos del juego** para cambiar una tecla. Selecciona el atajo y pulsa la nueva combinación. **Restablecer atajos** recupera las teclas predeterminadas.
+
+### Enderezar y teletransportar
+
+En la campaña individual de la versión compatible de Steam, pulsa **Ctrl + Inicio** en el juego o **Enderezar camión** en Studio. SnowRunner recoloca el camión en el terreno donde está, junto con el remolque enganchado.
+
+Mantén Studio abierto. Para el TP, marca un punto en una zona despejada del mapa actual. Después del autoguardado, vuelve al camión y pulsa **F8** dentro del juego. Elige un punto con **↑** o **↓** y confirma con **Intro**. **Retroceso** cierra el selector. También puedes usar **Partida en vivo → Leer ruta** para elegir un punto desde Studio.
+
+**Inicio / Home** oculta y muestra el menú. **Desconectar** lo desactiva durante la sesión actual. Si la conexión la creó Studio, cerrar Studio también la retira; al abrir de nuevo el juego se conecta de nuevo cuando la opción automática está activada.
+
+El estado **Conectado** indica que el menú está disponible, no que una operación de carga o reparación se haya ejecutado. El resultado de cada operación aparece en SnowRunner y lo guarda el propio juego. La compatibilidad de la conexión se comprueba en cada proceso nuevo.
+
+Mientras SnowRunner esté abierto, prepara los ajustes XML en Studio y cierra el juego antes de **Guardar** o restaurar su paquete. Steam puede reemplazar el paquete al actualizar o verificar el juego. El panel indica si se puede volver a preparar Cargas.
 
 ## Bibliotecas y componentes
 

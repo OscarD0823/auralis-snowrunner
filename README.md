@@ -21,6 +21,7 @@ En la [última versión publicada](https://github.com/OscarD0823/auralis-snowrun
 
 ## Qué puedes hacer
 
+- Detectar SnowRunner abierto y conectar con **Partida en vivo**. **Inicio / Home** abre las herramientas de reparación y repostaje gratuito. Una vez preparada la carga en campaña, **Mayús + Inicio** abre el selector de mercancía donde esté el camión.
 - Explorar **vehículos, remolques, motores, neumáticos y cabrestantes** en bibliotecas independientes.
 - Filtrar contenido base, DLC y mods; ver favoritos y modificados, y buscar contenido nuevo.
 - Editar con valores originales, explicaciones y niveles **Poco / Medio / Alto**, con copia de seguridad de `initial.pak`.
@@ -48,4 +49,4 @@ La vista 3D es una escena propia, no el motor ni la física de SnowRunner. Usa e
 
 Edición, interfaz y flujo de trabajo por [@OscarD0823](https://github.com/OscarD0823). También disponible: [RoadCraft Studio](https://github.com/OscarD0823/auralis-roadcraft).
 
-Código bajo [licencia MIT](LICENSE), conservando los [avisos de terceros](NOTICE.md) y sus [licencias](THIRD_PARTY_NOTICES.md). Herramienta no oficial, sin afiliación con Saber Interactive ni Focus Entertainment. Los recursos del juego se leen de tu instalación; no se incluyen en el repositorio ni en el instalador.
+Editor bajo [licencia MIT](LICENSE), conservando los [avisos de terceros](NOTICE.md) y sus [licencias](THIRD_PARTY_NOTICES.md). El componente independiente de conexión se incluye bajo GPL-3.0 con sus fuentes. Herramienta no oficial, sin afiliación con Saber Interactive ni Focus Entertainment. Los recursos del juego se leen de tu instalación; no se incluyen en el repositorio ni en el instalador.
