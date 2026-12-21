@@ -1,0 +1,1512 @@
+diff --git a/src/dll/CMakeLists.txt b/src/dll/CMakeLists.txt
+index c246b9f..d6ef9d7 100644
+--- a/src/dll/CMakeLists.txt
++++ b/src/dll/CMakeLists.txt
+@@ -24,8 +24,9 @@ add_library(srtm_dll SHARED
+     dllmain.cpp
+     module.cpp
+     pipe.cpp
++    route_picker.cpp
+ )
+ 
+ set_target_properties(srtm_dll PROPERTIES OUTPUT_NAME "srtm")
+ target_link_libraries(srtm_dll PRIVATE srtm_frame_hook srtm_tools_menu srtm_protocol
+-                                   srtm_build_identity)
++                                   srtm_build_identity gdi32 comctl32)
+diff --git a/src/dll/module.cpp b/src/dll/module.cpp
+index 3eee6e3..609ae2e 100644
+--- a/src/dll/module.cpp
++++ b/src/dll/module.cpp
+@@ -12,9 +12,14 @@
+ #include "frame_hook.h"
+ #include "image.h"
+ #include "pipe.h"
++#include "route_picker.h"
+ #include "tools_menu_scan.h"
+ 
++#include <commctrl.h>
++
++#include <atomic>
+ #include <cstdio>
++#include <utility>
+ 
+ namespace srtm {
+ namespace {
+@@ -51,7 +56,15 @@ ModuleStatus g_status;
+ 
+ // The hotkey is read by the game's thread every frame and written by whoever
+ // changes it, so it is interlocked rather than held under the status lock.
+-volatile LONG g_hotkey_vk = VK_HOME;
++SRWLOCK g_hotkey_lock = SRWLOCK_INIT;
++HotkeyBindings g_hotkeys{VK_HOME, VK_HOME | kShift, VK_HOME | kCtrl, VK_F8};
++uint32_t g_hotkey_revision = 0;
++bool g_in_game_teleport = false;
++volatile LONG g_accept_input = 1;
++constexpr UINT_PTR kInputSubclass = 1;
++std::atomic<HWND> g_key_window{nullptr};
++std::array<uint32_t, 256> g_keyboard_messages{};
++std::array<bool, 256> g_consumed_keys{};
+ 
+ // Set once the hook is in and cleared before it comes out, so the drain point
+ // stops doing work before the patch is removed.
+@@ -69,9 +82,17 @@ enum QueueState : LONG {
+ };
+ 
+ volatile LONG g_queue_state = kQueueEmpty;
+-bool g_queued_enable = false;
++enum class Action { HideMenu, ShowMenu, OpenCargo, SetMenuAnchor, Navigation, Upright, Teleport, DeliverRoute, ClosePicker };
++struct GameCommand {
++    Action action;
++    uint32_t argument = 0;
++    TeleportTarget destination;
++    RouteHeader route;
++    std::vector<RoutePoint> points;
++};
++GameCommand g_queued_command{Action::HideMenu};
+ ToolsMenuStatus g_queued_status = ToolsMenuStatus::NotConfigured;
+-ToolsMenuObservation g_queued_observation = {};
++NavigationObservation g_queued_navigation = {};
+ HANDLE g_queue_done = nullptr;
+ CRITICAL_SECTION g_queue_lock;
+ 
+@@ -81,11 +102,13 @@ void SetState(ModuleState state) {
+     LeaveCriticalSection(&g_status_lock);
+ }
+ 
+-void RecordCommand(ToolsMenuStatus status, const ToolsMenuObservation& observation) {
++void RecordCommand(ToolsMenuStatus status, const ToolsMenuObservation* observation = nullptr) {
+     EnterCriticalSection(&g_status_lock);
+     g_status.last_command = status;
+     g_status.last_command_valid = true;
+-    g_status.menu_on = observation.owned && observation.menu_slot != 0;
++    if (observation) {
++        g_status.menu_on = observation->owned && observation->menu_slot != 0;
++    }
+     LeaveCriticalSection(&g_status_lock);
+ }
+ 
+@@ -111,31 +134,137 @@ const uint8_t* MainModuleBase(uint32_t* size) {
+ // True only while the game itself has focus. Without this the hotkey would fire
+ // while the user is typing somewhere else, which is the one thing a global
+ // polled key must not do.
+-bool GameHasFocus() {
++HWND FocusedGameWindow() {
+     const HWND foreground = GetForegroundWindow();
+-    if (foreground == nullptr) {
+-        return false;
+-    }
++    if (!foreground) return nullptr;
+     DWORD pid = 0;
+     GetWindowThreadProcessId(foreground, &pid);
+-    return pid == GetCurrentProcessId();
++    return pid == GetCurrentProcessId() ? foreground : nullptr;
+ }
+ 
+-// Edge detection, so holding the key toggles once. Both the previous state and
+-// the poll live on the game's thread, so neither needs guarding.
+-void PollHotkey() {
+-    static bool was_down = false;
+-    const int key = static_cast<int>(InterlockedCompareExchange(&g_hotkey_vk, 0, 0));
+-    const bool down = key != 0 && (GetAsyncKeyState(key) & 0x8000) != 0 && GameHasFocus();
+-    const bool pressed = down && !was_down;
+-    was_down = down;
+-    if (!pressed) {
+-        return;
++bool KeyDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
++
++bool PickerKey(uint32_t key) {
++    return key == VK_UP || key == VK_DOWN || key == VK_RETURN || key == VK_BACK;
++}
++
++LRESULT CALLBACK GameKeyboard(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
++                              UINT_PTR id, DWORD_PTR) {
++    if (message == WM_NCDESTROY) {
++        RemoveWindowSubclass(window, GameKeyboard, id);
++        g_key_window = nullptr;
++    }
++    if (message == WM_KILLFOCUS || message == WM_NCDESTROY) {
++        g_keyboard_messages = {};
++        g_consumed_keys = {};
+     }
++    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_KEYUP || message == WM_SYSKEYUP) &&
++        wparam > 0 && wparam < g_keyboard_messages.size() && window == GetForegroundWindow() &&
++        InterlockedCompareExchange(&g_accept_input, 0, 0)) {
++        const auto key = static_cast<uint32_t>(wparam);
++        if (message == WM_KEYUP || message == WM_SYSKEYUP) {
++            if (std::exchange(g_consumed_keys[key], false)) return 0;
++        } else if (lparam & (1LL << 30)) {
++            if (g_consumed_keys[key]) return 0;
++        } else {
++            const uint32_t modifiers = ((GetKeyState(VK_SHIFT) & 0x8000) ? kShift : 0) |
++                ((GetKeyState(VK_CONTROL) & 0x8000) ? kCtrl : 0) |
++                ((GetKeyState(VK_MENU) & 0x8000) ? kAlt : 0);
++            const uint32_t chord = key | modifiers;
++            const bool in_picker = RoutePickerHasWindow();
++            bool handle = in_picker && !modifiers && PickerKey(key);
++            AcquireSRWLockShared(&g_hotkey_lock);
++            if (in_picker) handle = handle || chord == g_hotkeys[TeleportKey];
++            else handle = chord == g_hotkeys[ToolsKey] || chord == g_hotkeys[CargoKey] ||
++                chord == g_hotkeys[UprightKey] || (g_in_game_teleport && chord == g_hotkeys[TeleportKey]);
++            ReleaseSRWLockShared(&g_hotkey_lock);
++            if (handle && !(GetKeyState(VK_LWIN) & 0x8000) && !(GetKeyState(VK_RWIN) & 0x8000)) {
++                g_keyboard_messages[key] = chord;
++                g_consumed_keys[key] = true;
++                return 0;
++            }
++        }
++    }
++    return DefSubclassProc(window, message, wparam, lparam);
++}
++
++bool RemoveGameKeyboard() {
++    const HWND window = g_key_window;
++    if (window && IsWindow(window) && !RemoveWindowSubclass(window, GameKeyboard, kInputSubclass)) return false;
++    g_key_window = nullptr;
++    g_keyboard_messages = {};
++    g_consumed_keys = {};
++    return true;
++}
+ 
+-    ToolsMenuObservation observation = {};
+-    const ToolsMenuStatus status = SetToolsMenu(!ToolsMenuOwned(), &observation);
+-    RecordCommand(status, observation);
++bool UpdateGameKeyboard(HWND game) {
++    if (g_key_window == game) return game != nullptr;
++    if (!RemoveGameKeyboard() || !game || GetWindowThreadProcessId(game, nullptr) != GetCurrentThreadId()) return false;
++    if (!SetWindowSubclass(game, GameKeyboard, kInputSubclass, 0)) return false;
++    g_key_window = game;
++    return true;
++}
++
++void PollHotkeys() {
++    static std::array<bool, 256> previous{};
++    static HWND prior_focus = nullptr;
++    static uint32_t prior_revision = 0;
++    const HWND game = FocusedGameWindow();
++    const bool in_picker = UpdateRoutePicker(game);
++    if (!game || !InterlockedCompareExchange(&g_accept_input, 0, 0)) {
++        prior_focus = nullptr;
++        return;
++    }
++    const bool native_events = UpdateGameKeyboard(game);
++
++    AcquireSRWLockShared(&g_hotkey_lock);
++    const HotkeyBindings bindings = g_hotkeys;
++    const uint32_t revision = g_hotkey_revision;
++    ReleaseSRWLockShared(&g_hotkey_lock);
++
++    const bool prime = game != prior_focus || revision != prior_revision;
++    prior_focus = game;
++    prior_revision = revision;
++    std::array<bool, 256> sampled{};
++    std::array<uint32_t, 256> pressed{};
++    const uint32_t modifiers = (KeyDown(VK_SHIFT) ? kShift : 0) |
++        (KeyDown(VK_CONTROL) ? kCtrl : 0) | (KeyDown(VK_MENU) ? kAlt : 0);
++    auto sample = [&](uint32_t key) {
++        if (key == 0 || sampled[key]) return;
++        const bool down = KeyDown(static_cast<int>(key));
++        sampled[key] = true;
++        if (!prime) {
++            pressed[key] = native_events ? g_keyboard_messages[key]
++                : (down && !previous[key] ? key | modifiers : 0);
++        }
++        previous[key] = down;
++    };
++    for (const auto binding : bindings) sample(binding & 0xff);
++    for (const auto key : {VK_UP, VK_DOWN, VK_RETURN, VK_BACK}) sample(key);
++    g_keyboard_messages = {};
++    if (KeyDown(VK_LWIN) || KeyDown(VK_RWIN)) return;
++    auto matched = [&](HotkeyAction action) {
++        const uint32_t binding = bindings[action];
++        return binding && pressed[binding & 0xff] == binding;
++    };
++
++    if (in_picker) {
++        if (pressed[VK_BACK] == VK_BACK) CloseRoutePicker();
++        else if (pressed[VK_UP] == VK_UP) SelectRoutePoint(-1);
++        else if (pressed[VK_DOWN] == VK_DOWN) SelectRoutePoint(1);
++        else if (pressed[VK_RETURN] == VK_RETURN && RouteCanConfirm()) RecordCommand(ConfirmRoutePoint());
++        else if (matched(TeleportKey)) ToggleRoutePicker(game);
++        return;
++    }
++    if (g_in_game_teleport && matched(TeleportKey)) ToggleRoutePicker(game);
++    else if (matched(UprightKey)) {
++        NavigationObservation position{};
++        RecordCommand(MoveVehicle(nullptr, &position));
++    } else if (matched(CargoKey) || matched(ToolsKey)) {
++        ToolsMenuObservation observation{};
++        const auto result = matched(CargoKey) ? OpenCargo(&observation) : SetToolsMenu(!ToolsMenuOwned(), &observation);
++        RecordCommand(result, &observation);
++    }
+ }
+ 
+ void DrainQueuedCommand() {
+@@ -143,8 +272,39 @@ void DrainQueuedCommand() {
+         kQueuePending) {
+         return;
+     }
+-    g_queued_status = SetToolsMenu(g_queued_enable, &g_queued_observation);
+-    RecordCommand(g_queued_status, g_queued_observation);
++    ToolsMenuObservation menu = {};
++    switch (g_queued_command.action) {
++        case Action::HideMenu:
++        case Action::ShowMenu:
++            g_queued_status = SetToolsMenu(g_queued_command.action == Action::ShowMenu, &menu);
++            RecordCommand(g_queued_status, &menu);
++            break;
++        case Action::OpenCargo:
++            g_queued_status = OpenCargo(&menu);
++            RecordCommand(g_queued_status, &menu);
++            break;
++        case Action::SetMenuAnchor:
++            g_queued_status = SetMenuAnchor(g_queued_command.argument);
++            break;
++        case Action::Navigation:
++            g_queued_status = ObserveVehicle(&g_queued_navigation);
++            break;
++        case Action::Upright:
++            g_queued_status = MoveVehicle(nullptr, &g_queued_navigation);
++            RecordCommand(g_queued_status);
++            break;
++        case Action::Teleport:
++            g_queued_status = MoveVehicle(&g_queued_command.destination, &g_queued_navigation);
++            RecordCommand(g_queued_status);
++            break;
++        case Action::DeliverRoute:
++            g_queued_status = DeliverRoute(g_queued_command.argument, g_queued_command.route, std::move(g_queued_command.points));
++            break;
++        case Action::ClosePicker:
++            g_queued_status = CloseRoutePicker();
++            if (!RemoveGameKeyboard()) g_queued_status = ToolsMenuStatus::Faulted;
++            break;
++    }
+     InterlockedExchange(&g_queue_state, kQueueDone);
+     SetEvent(g_queue_done);
+ }
+@@ -263,9 +423,18 @@ DWORD WINAPI WorkerThread(LPVOID) {
+                                       report.layout.frame_tick_sample_length)) {
+                     SetState(ModuleState::Failed);
+                 } else {
++                    const bool known_steam_build = identity.sha256 ==
++                        "d46623b23808d19a40f7ebeec15332d11f97317637ec4d4e072a501bc78a77c8";
++                    const bool cargo_shortcut = ConfigureCargoShortcut(known_steam_build);
++                    const bool menu_anchor = ConfigureMenuAnchor(known_steam_build);
++                    const bool vehicle_actions = ConfigureVehicleActions(known_steam_build);
++                    g_in_game_teleport = vehicle_actions;
+                     InterlockedExchange(&g_running, 1);
+                     EnterCriticalSection(&g_status_lock);
+                     g_status.hook_installed = true;
++                    g_status.cargo_shortcut = cargo_shortcut;
++                    g_status.menu_anchor = menu_anchor;
++                    g_status.vehicle_actions = vehicle_actions;
+                     g_status.state = ModuleState::Ready;
+                     LeaveCriticalSection(&g_status_lock);
+                     return 0;
+@@ -298,7 +467,8 @@ void OnFrame() {
+     LeaveCriticalSection(&g_status_lock);
+ 
+     DrainQueuedCommand();
+-    PollHotkey();
++    PollHotkeys();
++    ApplyMenuAnchor();
+ }
+ 
+ bool StartModule(HMODULE self) {
+@@ -342,7 +512,8 @@ ModuleStatus GetModuleStatus() {
+     return copy;
+ }
+ 
+-ToolsMenuStatus RequestSetMenu(bool enable) {
++static ToolsMenuStatus RequestAction(GameCommand command,
++                                     NavigationObservation* observation = nullptr) {
+     if (!IsFrameHookInstalled()) {
+         return ToolsMenuStatus::NotConfigured;
+     }
+@@ -354,9 +525,9 @@ ToolsMenuStatus RequestSetMenu(bool enable) {
+         LeaveCriticalSection(&g_queue_lock);
+         return ToolsMenuStatus::Busy;
+     }
+-    g_queued_enable = enable;
++    g_queued_command = std::move(command);
+     g_queued_status = ToolsMenuStatus::NotConfigured;
+-    g_queued_observation = ToolsMenuObservation{};
++    g_queued_navigation = NavigationObservation{};
+     ResetEvent(g_queue_done);
+     InterlockedExchange(&g_queue_state, kQueuePending);
+ 
+@@ -366,6 +537,7 @@ ToolsMenuStatus RequestSetMenu(bool enable) {
+     ToolsMenuStatus status = ToolsMenuStatus::HookStalled;
+     if (WaitForSingleObject(g_queue_done, 2000) == WAIT_OBJECT_0) {
+         status = g_queued_status;
++        if (observation) *observation = g_queued_navigation;
+         InterlockedExchange(&g_queue_state, kQueueEmpty);
+     } else {
+         // Only withdraw a command the hook has not already claimed. If it is
+@@ -377,8 +549,62 @@ ToolsMenuStatus RequestSetMenu(bool enable) {
+     return status;
+ }
+ 
++ToolsMenuStatus RequestSetMenu(bool enable) {
++    return RequestAction({enable ? Action::ShowMenu : Action::HideMenu});
++}
++
++ToolsMenuStatus RequestOpenCargo() { return RequestAction({Action::OpenCargo}); }
++
++ToolsMenuStatus RequestSetMenuAnchor(uint32_t anchor) {
++    return RequestAction({Action::SetMenuAnchor, anchor});
++}
++
++ToolsMenuStatus RequestNavigation(NavigationObservation* observation) {
++    return RequestAction({Action::Navigation}, observation);
++}
++
++ToolsMenuStatus RequestMoveVehicle(const TeleportTarget* destination, NavigationObservation* observation) {
++    GameCommand command{destination ? Action::Teleport : Action::Upright};
++    if (destination) command.destination = *destination;
++    return RequestAction(std::move(command), observation);
++}
++
++ToolsMenuStatus RequestDeliverRoute(uint32_t ticket, const RouteHeader& header, std::vector<RoutePoint> points) {
++    GameCommand command{Action::DeliverRoute, ticket};
++    command.route = header;
++    command.points = std::move(points);
++    return RequestAction(std::move(command));
++}
++
++ToolsMenuStatus SetHotkeys(const HotkeyBindings& bindings) {
++    if (!IsFrameHookInstalled()) return ToolsMenuStatus::NotConfigured;
++    for (size_t i = 0; i < bindings.size(); ++i) {
++        const auto binding = bindings[i], key = binding & 0xff;
++        const bool supported = key == VK_BACK || key == VK_TAB || key == VK_RETURN ||
++            (key >= VK_SPACE && key <= VK_DOWN) || key == VK_INSERT || key == VK_DELETE ||
++            (key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z') ||
++            (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) || (key >= VK_F1 && key <= VK_F24);
++        if (!supported || (binding & ~0x7ffu)) return ToolsMenuStatus::HotkeysInvalid;
++        for (size_t j = 0; j < i; ++j) {
++            if (binding == bindings[j]) return ToolsMenuStatus::HotkeysInvalid;
++        }
++    }
++    AcquireSRWLockExclusive(&g_hotkey_lock);
++    g_hotkeys = bindings;
++    ++g_hotkey_revision;
++    ReleaseSRWLockExclusive(&g_hotkey_lock);
++    EnterCriticalSection(&g_status_lock);
++    g_status.hotkey_vk = bindings[ToolsKey] & 0xff;
++    LeaveCriticalSection(&g_status_lock);
++    return ToolsMenuStatus::Ok;
++}
++
+ void SetHotkey(uint32_t virtual_key) {
+-    InterlockedExchange(&g_hotkey_vk, static_cast<LONG>(virtual_key));
++    if (virtual_key > 0xff) return;
++    AcquireSRWLockExclusive(&g_hotkey_lock);
++    g_hotkeys[ToolsKey] = virtual_key;
++    ++g_hotkey_revision;
++    ReleaseSRWLockExclusive(&g_hotkey_lock);
+     EnterCriticalSection(&g_status_lock);
+     g_status.hotkey_vk = virtual_key;
+     LeaveCriticalSection(&g_status_lock);
+@@ -391,6 +617,15 @@ DetachOutcome DetachModule() {
+     const bool scan_worker_gone = StopScanWorker(2000);
+ 
+     SetState(ModuleState::Detaching);
++    InterlockedExchange(&g_accept_input, 0);
++    if (IsFrameHookInstalled()) {
++        const auto closed = RequestAction({Action::ClosePicker});
++        if (closed != ToolsMenuStatus::Ok && (RoutePickerHasWindow() || g_key_window)) {
++            InterlockedExchange(&g_accept_input, 1);
++            SetState(ModuleState::Ready);
++            return {};
++        }
++    }
+ 
+     // A menu of ours is taken away through the game's own destroy path, on the
+     // game's thread, while the hook that reaches that thread is still in.
+@@ -408,7 +643,7 @@ DetachOutcome DetachModule() {
+     // A scan loop that would not leave is a thread that can still execute this
+     // module's code, whatever the hook says. Cold has to mean nobody is in
+     // here, so it is the whole answer that gives way, not part of it.
+-    outcome.cold = outcome.cold && scan_worker_gone;
++    outcome.cold = outcome.cold && scan_worker_gone && !RoutePickerHasWindow() && !g_key_window;
+ 
+     // Three different endings, and the state has to tell them apart. Bytes that
+     // are not provably back mean the game is still patched, which the app must
+diff --git a/src/dll/module.h b/src/dll/module.h
+index 08529e1..6eda1a9 100644
+--- a/src/dll/module.h
++++ b/src/dll/module.h
+@@ -22,6 +22,7 @@
+ #include <windows.h>
+ 
+ #include <string>
++#include <vector>
+ 
+ namespace srtm {
+ 
+@@ -34,6 +35,9 @@ struct ModuleStatus {
+     ModuleState state = ModuleState::Scanning;
+     bool hook_installed = false;
+     bool menu_on = false;
++    bool cargo_shortcut = false;
++    bool menu_anchor = false;
++    bool vehicle_actions = false;
+     uint32_t hotkey_vk = VK_HOME;
+     uint64_t frames = 0;
+     ToolsMenuStatus last_command = ToolsMenuStatus::NotConfigured;
+@@ -51,6 +55,12 @@ ModuleStatus GetModuleStatus();
+ // thread except the game's own; the hotkey path does not go through this,
+ // because it is already on the right thread.
+ ToolsMenuStatus RequestSetMenu(bool enable);
++ToolsMenuStatus RequestOpenCargo();
++ToolsMenuStatus RequestSetMenuAnchor(uint32_t anchor);
++ToolsMenuStatus RequestNavigation(NavigationObservation* observation);
++ToolsMenuStatus RequestMoveVehicle(const TeleportTarget* destination, NavigationObservation* observation);
++ToolsMenuStatus RequestDeliverRoute(uint32_t ticket, const RouteHeader& header, std::vector<RoutePoint> points);
++ToolsMenuStatus SetHotkeys(const HotkeyBindings& bindings);
+ 
+ // Which key toggles the menu. Takes effect on the next frame.
+ void SetHotkey(uint32_t virtual_key);
+diff --git a/src/dll/pipe.cpp b/src/dll/pipe.cpp
+index 93a182e..6b95354 100644
+--- a/src/dll/pipe.cpp
++++ b/src/dll/pipe.cpp
+@@ -14,11 +14,16 @@
+ #include "module.h"
+ #include "pipe_io.h"
+ #include "protocol.h"
++#include "route_picker.h"
+ 
+ #include <sddl.h>
+ 
++#include <cstring>
++#include <iomanip>
++#include <locale>
++#include <sstream>
+ #include <string>
+-#include <vector>
++#include <utility>
+ 
+ namespace srtm {
+ namespace {
+@@ -36,7 +41,7 @@ ResponseHeader StatusHeader(std::string* report) {
+     header.last_command = static_cast<uint32_t>(status.last_command);
+     header.frames = status.frames;
+     if (status.hook_installed) {
+-        header.flags |= kFlagHookInstalled;
++        header.flags |= kFlagHookInstalled | kFlagHotkeys;
+     }
+     if (status.menu_on) {
+         header.flags |= kFlagMenuOn;
+@@ -44,6 +49,15 @@ ResponseHeader StatusHeader(std::string* report) {
+     if (status.last_command_valid) {
+         header.flags |= kFlagLastCommandValid;
+     }
++    if (status.cargo_shortcut) {
++        header.flags |= kFlagCargoShortcut;
++    }
++    if (status.menu_anchor) {
++        header.flags |= kFlagMenuAnchor;
++    }
++    if (status.vehicle_actions) {
++        header.flags |= kFlagVehicleActions;
++    }
+     *report = status.scan_report;
+     if (report->size() > kMaxReportBytes) {
+         report->resize(kMaxReportBytes);
+@@ -52,13 +66,69 @@ ResponseHeader StatusHeader(std::string* report) {
+     return header;
+ }
+ 
++void AppendPosition(std::ostringstream& line, const NavigationObservation& observation) {
++    const auto& point = observation.position;
++    line.imbue(std::locale::classic());
++    line << std::setprecision(9) << point.level << ' '
++         << point.x << ' ' << point.y << ' ' << point.z << ' '
++         << observation.up << ' ' << (observation.has_trailer ? 1 : 0);
++}
++
++ResponseHeader CommandHeader(ToolsMenuStatus result, std::string* report,
++                             const NavigationObservation* observation = nullptr) {
++    ResponseHeader header = StatusHeader(report);
++    header.last_command = static_cast<uint32_t>(result);
++    header.flags |= kFlagLastCommandValid;
++    if (result != ToolsMenuStatus::Ok && result != ToolsMenuStatus::AlreadyUpright) {
++        header.status = static_cast<uint32_t>(IsFrameHookInstalled()
++                                                  ? PipeStatus::CommandFailed
++                                                  : PipeStatus::NotReady);
++    } else if (observation) {
++        std::ostringstream line;
++        line << "nav1 ";
++        AppendPosition(line, *observation);
++        *report = line.str();
++        header.report_length = static_cast<uint32_t>(report->size());
++    }
++    return header;
++}
++
++struct Payload {
++    TeleportTarget target;
++    HotkeyBindings hotkeys{};
++    RouteHeader route;
++    std::vector<RoutePoint> points;
++};
++
++bool ReadPayload(HANDLE pipe, Opcode opcode, Payload* data) {
++    switch (opcode) {
++        case Opcode::Teleport:
++            return ReadAll(pipe, &data->target, sizeof(data->target)) &&
++                std::memchr(data->target.level, 0, sizeof(data->target.level));
++        case Opcode::SetHotkeys:
++            return ReadAll(pipe, &data->hotkeys, sizeof(data->hotkeys));
++        case Opcode::DeliverRoute: {
++            if (!ReadAll(pipe, &data->route, sizeof(data->route)) ||
++                !std::memchr(data->route.level, 0, sizeof(data->route.level)) ||
++                data->route.count > kMaxRoutePoints || data->route.unavailable > 1 ||
++                (data->route.unavailable && data->route.count)) return false;
++            data->points.resize(data->route.count);
++            return data->points.empty() || ReadAll(pipe, data->points.data(),
++                static_cast<DWORD>(data->points.size() * sizeof(RoutePoint)));
++        }
++        default:
++            return true;
++    }
++}
++
+ // Fills in the answer. `unload` says the caller must deliver this response and
+ // then take the module out of the process; it is the one request that ends with
+ // the code that is running being gone.
+-ResponseHeader Handle(const Request& request, std::string* report, bool* unload) {
++ResponseHeader Handle(const Request& request, Payload* data,
++                      std::string* report, bool* unload) {
+     *unload = false;
+ 
+-    if (request.magic != kProtocolMagic || request.version != kProtocolVersion) {
++    if (!data || request.magic != kProtocolMagic || request.version != kProtocolVersion) {
+         ResponseHeader header;
+         header.status = static_cast<uint32_t>(PipeStatus::ProtocolError);
+         return header;
+@@ -68,23 +138,53 @@ ResponseHeader Handle(const Request& request, std::string* report, bool* unload)
+         case Opcode::Status:
+             return StatusHeader(report);
+ 
+-        case Opcode::SetMenu: {
+-            const ToolsMenuStatus result = RequestSetMenu(request.argument != 0);
+-            ResponseHeader header = StatusHeader(report);
+-            header.last_command = static_cast<uint32_t>(result);
+-            header.flags |= kFlagLastCommandValid;
+-            if (result != ToolsMenuStatus::Ok) {
+-                header.status = static_cast<uint32_t>(IsFrameHookInstalled()
+-                                                          ? PipeStatus::CommandFailed
+-                                                          : PipeStatus::NotReady);
+-            }
+-            return header;
++        case Opcode::SetMenu:
++            return CommandHeader(RequestSetMenu(request.argument != 0), report);
++
++        case Opcode::OpenCargo:
++            return CommandHeader(RequestOpenCargo(), report);
++
++        case Opcode::SetMenuAnchor:
++            return CommandHeader(RequestSetMenuAnchor(request.argument), report);
++
++        case Opcode::Navigation: {
++            NavigationObservation observation = {};
++            const auto result = RequestNavigation(&observation);
++            return CommandHeader(result, report, &observation);
++        }
++
++        case Opcode::Upright:
++        case Opcode::Teleport: {
++            const auto* target = request.opcode == static_cast<uint32_t>(Opcode::Teleport) ? &data->target : nullptr;
++            NavigationObservation observation = {};
++            const auto result = RequestMoveVehicle(target, &observation);
++            return CommandHeader(result, report, &observation);
+         }
+ 
+         case Opcode::SetHotkey:
+             SetHotkey(request.argument);
+             return StatusHeader(report);
+ 
++        case Opcode::SetHotkeys:
++            return CommandHeader(SetHotkeys(data->hotkeys), report);
++
++        case Opcode::ReadRouteRequest: {
++            ResponseHeader header = StatusHeader(report);
++            const RouteRequest pending = PendingRoute();
++            report->clear();
++            if (pending.ticket) {
++                std::ostringstream line;
++                line << "pick1 " << pending.ticket << ' ';
++                AppendPosition(line, pending.origin);
++                *report = line.str();
++            }
++            header.report_length = static_cast<uint32_t>(report->size());
++            return header;
++        }
++
++        case Opcode::DeliverRoute:
++            return CommandHeader(RequestDeliverRoute(request.argument, data->route, std::move(data->points)), report);
++
+         case Opcode::Rescan:
+             RequestRescan();
+             return StatusHeader(report);
+@@ -141,7 +241,8 @@ DWORD WINAPI PipeThread(LPVOID) {
+         const HANDLE pipe = CreateNamedPipeW(
+             name.c_str(), PIPE_ACCESS_DUPLEX,
+             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+-            1, sizeof(ResponseHeader) + kMaxReportBytes, sizeof(Request), 0, &attributes);
++            1, sizeof(ResponseHeader) + kMaxReportBytes,
++            sizeof(Request) + sizeof(RouteHeader) + kMaxRoutePoints * sizeof(RoutePoint), 0, &attributes);
+         if (pipe == INVALID_HANDLE_VALUE) {
+             // Transient at first: an old instance's pipe may still be closing.
+             // Twenty tries at 50ms is a second, after which it is not coming.
+@@ -157,8 +258,11 @@ DWORD WINAPI PipeThread(LPVOID) {
+         if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+             Request request = {};
+             if (ReadAll(pipe, &request, sizeof(request))) {
++                Payload data{};
++                const bool usable = request.magic == kProtocolMagic && request.version == kProtocolVersion &&
++                                    ReadPayload(pipe, static_cast<Opcode>(request.opcode), &data);
+                 std::string report;
+-                ResponseHeader header = Handle(request, &report, &unload);
++                ResponseHeader header = Handle(request, usable ? &data : nullptr, &report, &unload);
+                 if (WriteAll(pipe, &header, sizeof(header)) &&
+                     (report.empty() || WriteAll(pipe, report.data(),
+                                                 static_cast<DWORD>(report.size())))) {
+diff --git a/src/dll/route_picker.cpp b/src/dll/route_picker.cpp
+new file mode 100644
+index 0000000..5c3495a
+--- /dev/null
++++ b/src/dll/route_picker.cpp
+@@ -0,0 +1,294 @@
++#include "route_picker.h"
++
++#include "module.h"
++#include "tools_menu.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <string>
++#include <utility>
++
++namespace srtm {
++namespace {
++
++constexpr wchar_t kWindowClass[] = L"AuralisSnowRunnerRoutePicker";
++constexpr int kVisiblePoints = 5;
++enum class Panel { Loading, Route, Notice };
++
++// Window state belongs to the frame thread. Only the pending request and the
++// class lifetime are observed by the pipe thread.
++HWND g_window = nullptr;
++HWND g_owner = nullptr;
++std::atomic<bool> g_class_registered{false};
++Panel g_panel = Panel::Loading;
++int g_dpi = 96;
++int g_selected = 0;
++ULONGLONG g_until = 0;
++RECT g_screen_bounds = {};
++std::wstring g_notice;
++NavigationObservation g_origin;
++std::vector<RoutePoint> g_points;
++SRWLOCK g_request_lock = SRWLOCK_INIT;
++RouteRequest g_request;
++uint32_t g_next_ticket = 0;
++
++int Scale(int logical) { return MulDiv(logical, g_dpi, 96); }
++
++void ClearRequest() {
++    AcquireSRWLockExclusive(&g_request_lock);
++    g_request = {};
++    ReleaseSRWLockExclusive(&g_request_lock);
++}
++
++void Fill(HDC dc, RECT rect, COLORREF colour) {
++    const HBRUSH brush = CreateSolidBrush(colour);
++    if (!brush) return;
++    FillRect(dc, &rect, brush);
++    DeleteObject(brush);
++}
++
++void Write(HDC dc, const wchar_t* text, int left, int top, int right, int bottom,
++           COLORREF colour, DWORD format = DT_SINGLELINE | DT_VCENTER) {
++    RECT rect{Scale(left), Scale(top), Scale(right), Scale(bottom)};
++    SetTextColor(dc, colour);
++    DrawTextW(dc, text, -1, &rect, format | DT_NOPREFIX);
++}
++
++void Paint(HWND window) {
++    PAINTSTRUCT paint{};
++    const HDC dc = BeginPaint(window, &paint);
++    if (!dc) return;
++    RECT client{};
++    GetClientRect(window, &client);
++    const int width = MulDiv(client.right, 96, g_dpi);
++    const int height = MulDiv(client.bottom, 96, g_dpi);
++    Fill(dc, client, RGB(19, 31, 38));
++    Fill(dc, RECT{0, 0, client.right, Scale(3)}, RGB(237, 194, 113));
++    SetBkMode(dc, TRANSPARENT);
++    const auto base_font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
++    const auto title_font = CreateFontW(-Scale(20), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
++        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
++    const auto body_font = CreateFontW(-Scale(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
++        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
++    const auto prior = SelectObject(dc, title_font ? title_font : base_font);
++    Write(dc, L"Teletransporte", 18, 12, width - 18, 43, RGB(248, 247, 243));
++    SelectObject(dc, body_font ? body_font : base_font);
++
++    if (g_panel == Panel::Route) {
++        const int count = static_cast<int>(g_points.size());
++        const int first = (std::min)((std::max)(0, g_selected - kVisiblePoints + 1),
++                                     (std::max)(0, count - kVisiblePoints));
++        const int end = (std::min)(count, first + kVisiblePoints);
++        for (int index = first; index < end; ++index) {
++            const RoutePoint& point = g_points[index];
++            const int top = 48 + (index - first) * 32;
++            const bool selected = index == g_selected;
++            if (selected) {
++                Fill(dc, RECT{Scale(12), Scale(top), client.right - Scale(12), Scale(top + 30)},
++                     RGB(77, 63, 39));
++            }
++            const auto distance = std::lround(std::hypot(point.x - g_origin.position.x, point.z - g_origin.position.z));
++            const std::wstring label = L"Punto " + std::to_wstring(point.number);
++            const std::wstring range = std::to_wstring(distance) + L" m";
++            const COLORREF text = selected ? RGB(255, 229, 164) : RGB(220, 230, 234);
++            Write(dc, label.c_str(), 23, top, width - 110, top + 30, text);
++            Write(dc, range.c_str(), width - 108, top, width - 23, top + 30, text,
++                  DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
++        }
++        Write(dc, L"\u2191\u2193 Elegir     Intro Confirmar     Retroceso Cerrar",
++              18, height - 34, width - 18, height - 7, RGB(197, 213, 222));
++    } else {
++        const wchar_t* message = g_panel == Panel::Loading ? L"Leyendo la ruta guardada\u2026" : g_notice.c_str();
++        Write(dc, message, 18, 51, width - 18, height - 15, RGB(220, 230, 234), DT_WORDBREAK);
++    }
++
++    SelectObject(dc, prior);
++    if (title_font) DeleteObject(title_font);
++    if (body_font) DeleteObject(body_font);
++    EndPaint(window, &paint);
++}
++
++LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
++    switch (message) {
++        case WM_PAINT: Paint(window); return 0;
++        case WM_ERASEBKGND: return 1;
++        case WM_NCHITTEST: return HTTRANSPARENT;
++        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
++        default: return DefWindowProcW(window, message, wparam, lparam);
++    }
++}
++
++bool PositionWindow() {
++    RECT client{};
++    POINT origin{};
++    if (!IsWindow(g_owner) || IsIconic(g_owner) || !GetClientRect(g_owner, &client) ||
++        !ClientToScreen(g_owner, &origin) || client.right < 240 || client.bottom < 220) return false;
++    const auto dpi = GetDpiForWindow(g_owner);
++    g_dpi = dpi ? static_cast<int>(dpi) : 96;
++    const int width = (std::min)(static_cast<int>(client.right) - 24, Scale(410));
++    const int rows = (std::min)(static_cast<int>(g_points.size()), kVisiblePoints);
++    const int height = Scale(g_panel == Panel::Route ? 90 + rows * 32 : 116);
++    const int x = origin.x + (client.right - width) / 2;
++    const int y = origin.y + (std::min)(client.bottom / 9, (std::max)(8L, client.bottom - height - 8L));
++    RECT bounds{x, y, x + width, y + height};
++    if (EqualRect(&g_screen_bounds, &bounds) && IsWindowVisible(g_window)) return true;
++    if (!SetWindowPos(g_window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) return false;
++    g_screen_bounds = bounds;
++    return true;
++}
++
++void Repaint() {
++    if (PositionWindow()) {
++        InvalidateRect(g_window, nullptr, FALSE);
++        UpdateWindow(g_window);
++    }
++}
++
++bool OpenWindow(HWND game) {
++    WNDCLASSW window_class{};
++    window_class.lpfnWndProc = WindowProcedure;
++    window_class.hInstance = ModuleHandle();
++    window_class.lpszClassName = kWindowClass;
++    if (!RegisterClassW(&window_class)) return false;
++    g_class_registered = true;
++    g_owner = game;
++    g_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
++        kWindowClass, L"Teletransporte de SnowRunner Studio", WS_POPUP,
++        0, 0, 1, 1, game, nullptr, ModuleHandle(), nullptr);
++    if (g_window && SetLayeredWindowAttributes(g_window, 0, 247, LWA_ALPHA) && PositionWindow()) return true;
++    CloseRoutePicker();
++    return false;
++}
++
++void ShowNotice(const wchar_t* message) {
++    ClearRequest();
++    g_panel = Panel::Notice;
++    g_notice = message;
++    g_points.clear();
++    g_until = GetTickCount64() + 4300;
++    Repaint();
++}
++
++bool ValidPoint(const RoutePoint& point) {
++    return point.number && std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z) &&
++        std::abs(point.x) <= 3000 && std::abs(point.z) <= 3000 && point.y >= -150 && point.y <= 1500;
++}
++
++}  // namespace
++
++RouteRequest PendingRoute() {
++    AcquireSRWLockShared(&g_request_lock);
++    const RouteRequest copy = g_request;
++    ReleaseSRWLockShared(&g_request_lock);
++    return copy;
++}
++
++bool RoutePickerHasWindow() { return g_class_registered; }
++
++ToolsMenuStatus CloseRoutePicker() {
++    ClearRequest();
++    if (g_window && IsWindow(g_window) && !DestroyWindow(g_window)) return ToolsMenuStatus::Faulted;
++    g_window = nullptr;
++    if (g_class_registered && !UnregisterClassW(kWindowClass, ModuleHandle())) return ToolsMenuStatus::Faulted;
++    g_class_registered = false;
++    g_owner = nullptr;
++    g_screen_bounds = {};
++    g_points.clear();
++    g_notice.clear();
++    return ToolsMenuStatus::Ok;
++}
++
++bool ToggleRoutePicker(HWND game_window) {
++    if (g_window) {
++        CloseRoutePicker();
++        return false;
++    }
++    if (g_class_registered || !game_window) return false;
++    g_panel = Panel::Loading;
++    g_selected = 0;
++    if (!OpenWindow(game_window)) return false;
++    const auto status = ObserveVehicle(&g_origin, true);
++    if (status == ToolsMenuStatus::CargoPanelOpen) {
++        ShowNotice(L"Cierra Cargas y vuelve al cami\u00f3n.");
++    } else if (status != ToolsMenuStatus::Ok) {
++        ShowNotice(L"Selecciona un cami\u00f3n en tu campa\u00f1a individual.");
++    } else {
++        if (++g_next_ticket == 0) ++g_next_ticket;
++        AcquireSRWLockExclusive(&g_request_lock);
++        g_request = {g_next_ticket, g_origin};
++        ReleaseSRWLockExclusive(&g_request_lock);
++        g_until = GetTickCount64() + 8500;
++        Repaint();
++    }
++    return true;
++}
++
++bool UpdateRoutePicker(HWND focused_game) {
++    if (!g_window) return false;
++    if (g_owner != focused_game || !PositionWindow()) {
++        CloseRoutePicker();
++        return false;
++    }
++    if (g_until && GetTickCount64() >= g_until) {
++        if (g_panel == Panel::Loading) ShowNotice(L"Studio no respondi\u00f3. Comprueba que siga conectado.");
++        else { CloseRoutePicker(); return false; }
++    }
++    return true;
++}
++
++ToolsMenuStatus DeliverRoute(uint32_t ticket, const RouteHeader& header, std::vector<RoutePoint> points) {
++    if (!g_window || g_panel != Panel::Loading || !ticket || ticket != PendingRoute().ticket) return ToolsMenuStatus::Ok;
++    if (memcmp(header.level, g_origin.position.level, sizeof(header.level)) != 0 ||
++        header.count != points.size() || !std::all_of(points.begin(), points.end(), ValidPoint)) {
++        ShowNotice(L"La ruta del mapa cambi\u00f3. Vuelve a abrir el selector.");
++        return ToolsMenuStatus::DestinationUnavailable;
++    }
++    if (header.unavailable || points.empty()) {
++        ShowNotice(header.unavailable ? L"Espera al autoguardado y vuelve a abrir el selector."
++            : L"Marca un punto en el mapa y espera al autoguardado.");
++        return ToolsMenuStatus::Ok;
++    }
++    ClearRequest();
++    g_points = std::move(points);
++    g_panel = Panel::Route;
++    g_until = 0;
++    Repaint();
++    return ToolsMenuStatus::Ok;
++}
++
++bool RouteCanConfirm() { return g_window && g_panel == Panel::Route; }
++
++void SelectRoutePoint(int direction) {
++    if (!RouteCanConfirm()) return;
++    const int count = static_cast<int>(g_points.size());
++    g_selected = (g_selected + direction + count) % count;
++    Repaint();
++}
++
++ToolsMenuStatus ConfirmRoutePoint() {
++    if (!RouteCanConfirm() || GetForegroundWindow() != g_owner) return ToolsMenuStatus::WorldUnavailable;
++    NavigationObservation current{};
++    const auto observed = ObserveVehicle(&current, true);
++    if (observed != ToolsMenuStatus::Ok || current.active_vehicle != g_origin.active_vehicle ||
++        memcmp(current.position.level, g_origin.position.level, sizeof(current.position.level)) != 0) {
++        ShowNotice(L"Vuelve al cami\u00f3n y abre de nuevo el selector.");
++        return observed == ToolsMenuStatus::Ok ? ToolsMenuStatus::DestinationUnavailable : observed;
++    }
++    const RoutePoint point = g_points[g_selected];
++    TeleportTarget target = current.position;
++    target.x = point.x;
++    target.y = point.y;
++    target.z = point.z;
++    const ToolsMenuStatus result = MoveVehicle(&target, &current);
++    if (result == ToolsMenuStatus::Ok) {
++        const std::wstring message = L"Teletransportado al punto " + std::to_wstring(point.number) + L".";
++        ShowNotice(message.c_str());
++    } else {
++        ShowNotice(L"SnowRunner no confirm\u00f3 el movimiento. Revisa el cami\u00f3n.");
++    }
++    return result;
++}
++
++}  // namespace srtm
+diff --git a/src/dll/route_picker.h b/src/dll/route_picker.h
+new file mode 100644
+index 0000000..cbb138d
+--- /dev/null
++++ b/src/dll/route_picker.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include "protocol.h"
++
++#include <windows.h>
++#include <vector>
++
++namespace srtm {
++
++struct RouteRequest {
++    uint32_t ticket = 0;
++    NavigationObservation origin;
++};
++
++// The pipe reads this snapshot. Only the game thread opens, updates, or
++// confirms a picker, so a saved route never moves a truck on the pipe thread.
++RouteRequest PendingRoute();
++ToolsMenuStatus DeliverRoute(uint32_t ticket, const RouteHeader& header, std::vector<RoutePoint> points);
++
++bool ToggleRoutePicker(HWND game_window);
++bool RoutePickerHasWindow();
++bool UpdateRoutePicker(HWND focused_game);
++ToolsMenuStatus CloseRoutePicker();
++void SelectRoutePoint(int direction);
++bool RouteCanConfirm();
++ToolsMenuStatus ConfirmRoutePoint();
++
++}  // namespace srtm
+diff --git a/src/dll/tools_menu.cpp b/src/dll/tools_menu.cpp
+index ca14022..1b6c06d 100644
+--- a/src/dll/tools_menu.cpp
++++ b/src/dll/tools_menu.cpp
+@@ -11,6 +11,7 @@
+ #include <windows.h>
+ 
+ #include <cstring>
++#include <cmath>
+ 
+ namespace srtm {
+ namespace {
+@@ -29,6 +30,34 @@ bool g_configured = false;
+ uint64_t g_created_menu = 0;
+ bool g_gate_set = false;
+ 
++// Steam 1.907887.SNOW_DLC_19, checked against the executable hash as well
++// as the dispatcher and its specific Cargas branch.
++constexpr uint32_t kCargoDispatch = 0xAB56A0;
++constexpr uint32_t kCargoCase = 0xAB5777;
++constexpr uint32_t kActiveVehicleSlot = 0x2A93BF8;
++constexpr uint32_t kCargoManagerType = 0x21FC310;
++constexpr uint64_t kScriptPointerMask = 0xFF00FFFFFFFFFFFFULL;
++bool g_cargo_configured = false;
++
++constexpr uint32_t kPolygonDialogVtable = 0x2228D30;
++constexpr uint32_t kApplyDialogAlignment = 0xDE4F30;
++constexpr uint32_t kViewportHeight = 0x2AA666C;
++constexpr int kExpandedMenuHeight = 11 * 28;
++constexpr uint32_t kTruckWorldTransform = 0xD67480;
++constexpr uint32_t kPlaceTruckOnTerrain = 0xA69A30;
++constexpr uint32_t kTruckTrailer = 0x7D8;
++bool g_anchor_configured = false;
++bool g_vehicle_configured = false;
++uint32_t g_menu_anchor = 3;
++uint64_t g_positioned_menu = 0;
++
++struct MenuAxis {
++    uint32_t alignment;
++    int margin;
++    float offset;
++};
++MenuAxis g_original_y = {};
++
+ const uint8_t* ModuleAddress(uint32_t rva, size_t count) {
+     if (g_module_base == nullptr || rva == 0 || rva >= g_module_size ||
+         count > g_module_size - rva) {
+@@ -101,6 +130,159 @@ void Observe(uint64_t system_object, ToolsMenuObservation* observation) {
+     observation->owned = ToolsMenuOwned();
+ }
+ 
++bool CargoSiteMatches() {
++    constexpr uint8_t prologue[] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x28};
++    constexpr uint8_t branch[] = {0x48, 0x8B, 0x0D, 0xC2, 0x39, 0xFA, 0x01, 0x48, 0x85, 0xC9, 0x0F, 0x84};
++    const uint8_t* dispatch = ModuleAddress(kCargoDispatch, sizeof(prologue));
++    const uint8_t* cargo_case = ModuleAddress(kCargoCase, sizeof(branch));
++    return dispatch && cargo_case &&
++           memcmp(dispatch, prologue, sizeof(prologue)) == 0 &&
++           memcmp(cargo_case, branch, sizeof(branch)) == 0;
++}
++
++template <typename T>
++T ReadField(uint64_t object, size_t offset) {
++    const auto* address = reinterpret_cast<const T*>(object + offset);
++    return object && IsReadableRange(address, sizeof(T)) ? *address : T{};
++}
++
++template <size_t N>
++bool Matches(uint32_t rva, const uint8_t (&expected)[N]) {
++    const auto* address = ModuleAddress(rva, N);
++    return address && memcmp(address, expected, N) == 0;
++}
++
++bool AlignSiteMatches() {
++    const uint8_t signature[] = {0x4C, 0x8B, 0x51, 0x08, 0x4C, 0x8B, 0xC1, 0x8B, 0x41, 0x24, 0x41, 0x8B, 0x92};
++    return Matches(kApplyDialogAlignment, signature) && ModuleAddress(kViewportHeight, sizeof(int));
++}
++
++bool VehicleSitesMatch() {
++    const uint8_t read[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x49, 0x60};
++    const uint8_t place[] = {0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA9};
++    const uint8_t attached[] = {0x48, 0x8B, 0x9F, 0xD8, 0x07, 0x00, 0x00, 0x48, 0x85, 0xDB, 0x0F, 0x84};
++    return Matches(kTruckWorldTransform, read) && Matches(kPlaceTruckOnTerrain, place) &&
++           Matches(0xA69B6F, attached);
++}
++
++bool Relayout(uint64_t dialog, const MenuAxis& x, const MenuAxis& y) {
++    using Apply = void (*)(void*);
++    __try {
++        *reinterpret_cast<int*>(dialog + 0x14) = x.margin;
++        *reinterpret_cast<int*>(dialog + 0x18) = y.margin;
++        *reinterpret_cast<float*>(dialog + 0x1C) = x.offset;
++        *reinterpret_cast<float*>(dialog + 0x20) = y.offset;
++        *reinterpret_cast<uint32_t*>(dialog + 0x24) = x.alignment;
++        *reinterpret_cast<uint32_t*>(dialog + 0x28) = y.alignment;
++        reinterpret_cast<Apply>(ModuleAddress(kApplyDialogAlignment, 1))(reinterpret_cast<void*>(dialog));
++        return true;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return false;
++    }
++}
++
++struct CampaignTruck {
++    uint64_t system = 0;
++    uint64_t truck = 0;
++    char level[32] = {};
++};
++
++bool ReadCampaignTruck(CampaignTruck* result) {
++    const uint64_t logic = ReadSlot(g_layout.game_logic_slot_rva);
++    const uint64_t vehicle = ReadSlot(kActiveVehicleSlot);
++    const uint64_t system = ReadSlot(g_layout.system_slot_rva);
++    if (!logic || !system || !IsReadableRange(reinterpret_cast<const void*>(logic + 0x614), 8) ||
++        !ReadField<uint64_t>(logic, g_layout.terrain_offset) ||
++        ReadField<uint8_t>(logic, 0x614) != 1 || ReadField<uint32_t>(logic, 0x618) != 0) return false;
++    const uint64_t truck = ReadField<uint64_t>(vehicle, 8);
++    const uint32_t length = ReadField<uint32_t>(system, 0x10);
++    if (!truck || !ReadField<uint64_t>(truck, 0x60) || length < 9 || length >= sizeof(result->level)) return false;
++    const auto* level = reinterpret_cast<const char*>(length < 16 ? system + 0x18 : ReadField<uint64_t>(system, 0x18));
++    if (!IsReadableRange(level, length) ||
++        (memcmp(level, "level_us_", 9) != 0 && memcmp(level, "level_ru_", 9) != 0)) return false;
++    for (uint32_t index = 0; index < length; ++index) {
++        const char ch = level[index];
++        if (ch != '_' && !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')) return false;
++    }
++    memcpy(result->level, level, length);
++    result->system = system;
++    result->truck = truck;
++    return true;
++}
++
++struct alignas(16) TruckMatrix { float cells[16] = {}; };
++
++bool WorldMatrix(uint64_t truck, TruckMatrix* matrix) {
++    using Read = void* (*)(void*, TruckMatrix*);
++    __try {
++        reinterpret_cast<Read>(ModuleAddress(kTruckWorldTransform, 1))(reinterpret_cast<void*>(truck), matrix);
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return false;
++    }
++    for (float cell : matrix->cells) {
++        if (!std::isfinite(cell)) return false;
++    }
++    return std::abs(matrix->cells[15] - 1.0f) < 0.01f;
++}
++
++void UpdateObservation(const CampaignTruck& current, const TruckMatrix& matrix, NavigationObservation* result) {
++    memcpy(result->position.level, current.level, sizeof(current.level));
++    result->position.x = matrix.cells[12];
++    result->position.y = matrix.cells[13];
++    result->position.z = matrix.cells[14];
++    result->up = matrix.cells[5];
++    result->has_trailer = ReadField<uint64_t>(current.truck, kTruckTrailer) != 0;
++    result->active_vehicle = current.truck;
++}
++
++// Keep the truck's current compass heading. A nearly vertical nose has no
++// reliable projected heading, so use the horizontal projection of its axle.
++bool LevelHeading(const TruckMatrix& current, TruckMatrix* result) {
++    float x = current.cells[0], z = current.cells[2];
++    float length = std::hypot(x, z);
++    if (length < 0.05f) {
++        x = current.cells[10];
++        z = -current.cells[8];
++        length = std::hypot(x, z);
++    }
++    if (length < 0.05f) return false;
++    x /= length;
++    z /= length;
++    const TruckMatrix aligned = {{x, 0, z, 0, 0, 1, 0, 0, -z, 0, x, 0, 0, 0, 0, 1}};
++    *result = aligned;
++    return true;
++}
++
++bool PlaceTruck(uint64_t truck, const TruckMatrix* matrix) {
++    using Place = void (*)(bool, void*, const TruckMatrix*, bool, bool);
++    __try {
++        // The game's placement step samples the native terrain and repositions
++        // an attached trailer at its hitch before settling both vehicles.
++        reinterpret_cast<Place>(ModuleAddress(kPlaceTruckOnTerrain, 1))(false, reinterpret_cast<void*>(truck), matrix, true, true);
++        return true;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return false;
++    }
++}
++
++uint64_t CargoPopup(uint64_t system) {
++    const uint64_t manager = ReadField<uint64_t>(system, 0xC0) & kScriptPointerMask;
++    if (ReadField<uint64_t>(manager, 0x30) != reinterpret_cast<uint64_t>(ModuleAddress(kCargoManagerType, 1))) {
++        return 0;
++    }
++    return ReadField<uint64_t>(manager, 0x50) & kScriptPointerMask;
++}
++
++bool DispatchCargo(uint64_t dialog) {
++    using DialogEvent = bool (*)(void*, uint32_t, uint32_t, void*);
++    __try {
++        const auto dispatch = reinterpret_cast<DialogEvent>(ModuleAddress(kCargoDispatch, 1));
++        return dispatch(reinterpret_cast<void*>(dialog), 0x101, 5, nullptr);
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return false;
++    }
++}
++
+ }  // namespace
+ 
+ bool ConfigureToolsMenu(const ToolsMenuLayout& layout,
+@@ -131,6 +313,148 @@ bool ConfigureToolsMenu(const ToolsMenuLayout& layout,
+ 
+ bool ToolsMenuConfigured() { return g_configured; }
+ 
++bool ConfigureCargoShortcut(bool supported_build) {
++    g_cargo_configured = supported_build && CargoSiteMatches();
++    return g_cargo_configured;
++}
++
++bool ConfigureMenuAnchor(bool supported_build) {
++    g_anchor_configured = supported_build && AlignSiteMatches();
++    return g_anchor_configured;
++}
++
++bool ConfigureVehicleActions(bool supported_build) {
++    g_vehicle_configured = supported_build && VehicleSitesMatch();
++    return g_vehicle_configured;
++}
++
++ToolsMenuStatus ApplyMenuAnchor() {
++    if (!g_anchor_configured) return ToolsMenuStatus::NotConfigured;
++    if (!g_created_menu || ReadSlot(g_layout.polygon_menu_slot_rva) != g_created_menu) return ToolsMenuStatus::Ok;
++    const uint64_t dialog = ReadField<uint64_t>(g_created_menu, 8);
++    if (ReadField<uint64_t>(dialog, 0) != reinterpret_cast<uint64_t>(ModuleAddress(kPolygonDialogVtable, 1))) {
++        return ToolsMenuStatus::MenuForeign;
++    }
++    const int width = ReadField<int>(dialog, 0x30);
++    if (width < 32 || width > 512) return ToolsMenuStatus::WorldUnavailable;
++    const MenuAxis current_x = {ReadField<uint32_t>(dialog, 0x24), ReadField<int>(dialog, 0x14), ReadField<float>(dialog, 0x1C)};
++    const MenuAxis current_y = {ReadField<uint32_t>(dialog, 0x28), ReadField<int>(dialog, 0x18), ReadField<float>(dialog, 0x20)};
++    if (g_positioned_menu != g_created_menu) {
++        const uint64_t window = ReadField<uint64_t>(dialog, 8);
++        if (!window) return ToolsMenuStatus::WorldUnavailable;
++        g_original_y = current_y.alignment ? current_y : MenuAxis{1, 0, static_cast<float>(ReadField<int>(window, 0x9C))};
++        g_positioned_menu = g_created_menu;
++    }
++    const int viewport_height = *reinterpret_cast<const int*>(ModuleAddress(kViewportHeight, sizeof(int)));
++    MenuAxis x = {5, 0, static_cast<float>(width)};
++    MenuAxis y = g_original_y;
++    switch (g_menu_anchor) {
++        case 1: x = {1, 0, 16.0f}; break;
++        case 2: x = {6, width / 2, 0.0f}; break;
++        case 3:
++            if (viewport_height >= 720 && viewport_height <= 4096) {
++                // Keep the full menu in the gap above the driving controls.
++                // Reserve the expanded height even when only the title is shown.
++                y = {1, 0, static_cast<float>(viewport_height * 66 / 100 - kExpandedMenuHeight)};
++            } else {
++                x = {6, width / 2, 0.0f};
++            }
++            break;
++    }
++    if (current_x.alignment == x.alignment && current_x.margin == x.margin && current_x.offset == x.offset &&
++        current_y.alignment == y.alignment && current_y.margin == y.margin && current_y.offset == y.offset) {
++        return ToolsMenuStatus::Ok;
++    }
++    if (!AlignSiteMatches()) return ToolsMenuStatus::SiteChanged;
++    return Relayout(dialog, x, y) ? ToolsMenuStatus::Ok : ToolsMenuStatus::Faulted;
++}
++
++ToolsMenuStatus SetMenuAnchor(uint32_t anchor) {
++    if (!g_anchor_configured) return ToolsMenuStatus::NotConfigured;
++    if (anchor > 3) return ToolsMenuStatus::DestinationUnavailable;
++    g_menu_anchor = anchor;
++    return ApplyMenuAnchor();
++}
++
++ToolsMenuStatus ObserveVehicle(NavigationObservation* observation, bool require_closed_cargo) {
++    if (!g_vehicle_configured) return ToolsMenuStatus::NotConfigured;
++    if (!VehicleSitesMatch()) return ToolsMenuStatus::SiteChanged;
++    CampaignTruck current;
++    TruckMatrix matrix;
++    if (!ReadCampaignTruck(&current) || !WorldMatrix(current.truck, &matrix)) return ToolsMenuStatus::WorldUnavailable;
++    if (require_closed_cargo && CargoPopup(current.system)) return ToolsMenuStatus::CargoPanelOpen;
++    UpdateObservation(current, matrix, observation);
++    return ToolsMenuStatus::Ok;
++}
++
++ToolsMenuStatus MoveVehicle(const TeleportTarget* destination, NavigationObservation* observation) {
++    if (!g_vehicle_configured) return ToolsMenuStatus::NotConfigured;
++    if (!VehicleSitesMatch()) return ToolsMenuStatus::SiteChanged;
++    CampaignTruck current;
++    TruckMatrix source, target;
++    if (!ReadCampaignTruck(&current) || !WorldMatrix(current.truck, &source)) return ToolsMenuStatus::WorldUnavailable;
++    if (CargoPopup(current.system)) return ToolsMenuStatus::CargoPanelOpen;
++    UpdateObservation(current, source, observation);
++
++    const TeleportTarget point = destination ? *destination : observation->position;
++    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z) ||
++        std::abs(point.x) > 3000 || std::abs(point.z) > 3000 || point.y < -150 || point.y > 1500 ||
++        strncmp(point.level, current.level, sizeof(current.level)) != 0) return ToolsMenuStatus::DestinationUnavailable;
++    const uint64_t trailer = ReadField<uint64_t>(current.truck, kTruckTrailer);
++    TruckMatrix trailer_source;
++    if (trailer && !WorldMatrix(trailer, &trailer_source)) return ToolsMenuStatus::WorldUnavailable;
++    if (!destination && source.cells[5] >= 0.88f && (!trailer || trailer_source.cells[5] >= 0.88f)) {
++        return ToolsMenuStatus::AlreadyUpright;
++    }
++    if (!LevelHeading(source, &target)) return ToolsMenuStatus::MovementUnconfirmed;
++    target.cells[12] = point.x;
++    target.cells[13] = point.y;
++    target.cells[14] = point.z;
++
++    TruckMatrix placed;
++    TruckMatrix trailer_placed;
++    if (!PlaceTruck(current.truck, &target) || !WorldMatrix(current.truck, &placed)) return ToolsMenuStatus::Faulted;
++    UpdateObservation(current, placed, observation);
++    if (std::hypot(placed.cells[12] - point.x, placed.cells[14] - point.z) > 4.0f ||
++        ReadField<uint64_t>(current.truck, kTruckTrailer) != trailer ||
++        (trailer && (!WorldMatrix(trailer, &trailer_placed) ||
++                     std::hypot(trailer_placed.cells[12] - placed.cells[12], trailer_placed.cells[14] - placed.cells[14]) > 60.0f))) {
++        return ToolsMenuStatus::MovementUnconfirmed;
++    }
++    if (!destination && (placed.cells[5] < 0.55f || (trailer && trailer_placed.cells[5] < 0.55f))) {
++        return ToolsMenuStatus::MovementUnconfirmed;
++    }
++    return ToolsMenuStatus::Ok;
++}
++
++ToolsMenuStatus OpenCargo(ToolsMenuObservation* observation) {
++    const uint64_t system = ReadSlot(g_layout.system_slot_rva);
++    if (system && IsReadableRange(reinterpret_cast<const void*>(system + g_layout.gate_offset), 1)) {
++        Observe(system, observation);
++    }
++    if (!g_cargo_configured) return ToolsMenuStatus::NotConfigured;
++    if (!CargoSiteMatches()) return ToolsMenuStatus::SiteChanged;
++
++    const uint64_t logic = ReadSlot(g_layout.game_logic_slot_rva);
++    const uint64_t vehicle = ReadSlot(kActiveVehicleSlot);
++    const auto* flags = reinterpret_cast<const void*>(logic + 0x614);
++    if (!system || !logic || !IsReadableRange(flags, 8) ||
++        !ReadField<uint64_t>(logic, g_layout.terrain_offset) ||
++        ReadField<uint8_t>(logic, 0x614) != 1 || ReadField<uint32_t>(logic, 0x618) != 0 ||
++        !ReadField<uint64_t>(vehicle, 8)) {
++        return ToolsMenuStatus::WorldUnavailable;
++    }
++    if (CargoPopup(system)) return ToolsMenuStatus::Ok;
++    if (!observation->menu_slot || !observation->owned) {
++        const auto enable = SetToolsMenu(true, observation);
++        if (enable != ToolsMenuStatus::Ok) return enable;
++    }
++    const uint64_t dialog = ReadField<uint64_t>(observation->menu_slot, 8);
++    if (!dialog || observation->menu_slot != g_created_menu) return ToolsMenuStatus::MenuForeign;
++    if (!DispatchCargo(dialog)) return ToolsMenuStatus::Faulted;
++    return CargoPopup(system) ? ToolsMenuStatus::Ok : ToolsMenuStatus::MenuFailed;
++}
++
+ bool ToolsMenuOwned() { return g_created_menu != 0 || g_gate_set; }
+ 
+ ToolsMenuStatus SetToolsMenu(bool enable, ToolsMenuObservation* observation) {
+@@ -203,6 +527,7 @@ ToolsMenuStatus SetToolsMenu(bool enable, ToolsMenuObservation* observation) {
+             return ToolsMenuStatus::MenuFailed;
+         }
+         g_created_menu = observation->menu_slot;
++        g_positioned_menu = 0;
+         observation->owned = true;
+         return ToolsMenuStatus::Ok;
+     }
+diff --git a/src/dll/tools_menu.h b/src/dll/tools_menu.h
+index cc91efa..c4841a0 100644
+--- a/src/dll/tools_menu.h
++++ b/src/dll/tools_menu.h
+@@ -37,6 +37,16 @@ bool ConfigureToolsMenu(const ToolsMenuLayout& layout,
+ 
+ bool ToolsMenuConfigured();
+ 
++// Shortcut for the native Cargas button. Available only on the tested build.
++bool ConfigureCargoShortcut(bool supported_build);
++ToolsMenuStatus OpenCargo(ToolsMenuObservation* observation);
++bool ConfigureMenuAnchor(bool supported_build);
++bool ConfigureVehicleActions(bool supported_build);
++ToolsMenuStatus ApplyMenuAnchor();
++ToolsMenuStatus SetMenuAnchor(uint32_t anchor);
++ToolsMenuStatus ObserveVehicle(NavigationObservation* observation, bool require_closed_cargo = false);
++ToolsMenuStatus MoveVehicle(const TeleportTarget* destination, NavigationObservation* observation);
++
+ // True while this module has a menu or a gate of its own to undo. Detach uses
+ // this to decide whether it owes the game a teardown.
+ bool ToolsMenuOwned();
+diff --git a/src/protocol/protocol.h b/src/protocol/protocol.h
+index 97504f7..6ec5dc7 100644
+--- a/src/protocol/protocol.h
++++ b/src/protocol/protocol.h
+@@ -13,6 +13,8 @@
+ 
+ #include <stdint.h>
+ 
++#include <array>
++#include <cstddef>
+ #include <string>
+ 
+ namespace srtm {
+@@ -35,6 +37,14 @@ enum class Opcode : uint32_t {
+     SetHotkey = 2,  // argument: a virtual-key code, 0 to disable the hotkey
+     Detach = 3,     // argument ignored
+     Rescan = 4,     // argument ignored: look for the build again, from the top
++    OpenCargo = 5,  // argument ignored: open the game's native cargo panel
++    SetMenuAnchor = 6, // 0 right, 1 left, 2 centre, 3 above the handbrake
++    Upright = 7,
++    Navigation = 8,
++    Teleport = 9,  // Request is followed by one TeleportTarget
++    SetHotkeys = 10,
++    ReadRouteRequest = 11,
++    DeliverRoute = 12,  // argument: request ticket, followed by route header and points
+ };
+ 
+ enum class PipeStatus : uint32_t {
+@@ -70,6 +80,11 @@ enum class ToolsMenuStatus : uint32_t {
+     Faulted = 7,           // the call itself raised
+     Busy = 8,              // another command is already in flight
+     HookStalled = 9,       // queued, but the game's thread never drained it
++    AlreadyUpright = 10,
++    DestinationUnavailable = 11,
++    CargoPanelOpen = 12,
++    MovementUnconfirmed = 13,
++    HotkeysInvalid = 14,
+ };
+ 
+ // The canonical short phrase for each, for the diagnostics report and for
+@@ -87,6 +102,11 @@ inline const char* ToolsMenuStatusText(ToolsMenuStatus status) {
+         case ToolsMenuStatus::Faulted: return "call faulted";
+         case ToolsMenuStatus::Busy: return "busy";
+         case ToolsMenuStatus::HookStalled: return "hook not draining";
++        case ToolsMenuStatus::AlreadyUpright: return "truck is upright";
++        case ToolsMenuStatus::DestinationUnavailable: return "destination unavailable";
++        case ToolsMenuStatus::CargoPanelOpen: return "close the cargo panel first";
++        case ToolsMenuStatus::MovementUnconfirmed: return "movement not confirmed by game";
++        case ToolsMenuStatus::HotkeysInvalid: return "invalid or duplicate shortcuts";
+     }
+     return "unknown";
+ }
+@@ -114,6 +134,18 @@ constexpr uint32_t kFlagUnloading = 1u << 3;
+ // Detach removed the patch but a thread was still inside the module, so it
+ // stayed loaded. Sending Detach again finishes the unload.
+ constexpr uint32_t kFlagStillWarm = 1u << 4;
++constexpr uint32_t kFlagCargoShortcut = 1u << 5;
++constexpr uint32_t kFlagMenuAnchor = 1u << 6;
++constexpr uint32_t kFlagVehicleActions = 1u << 7;
++constexpr uint32_t kFlagHotkeys = 1u << 8;
++
++// Low byte is a virtual-key code. The next three bits are Shift, Ctrl and Alt.
++enum HotkeyAction : std::size_t { ToolsKey, CargoKey, UprightKey, TeleportKey, HotkeyCount };
++using HotkeyBindings = std::array<uint32_t, HotkeyCount>;
++constexpr uint32_t kShift = 0x100;
++constexpr uint32_t kCtrl = 0x200;
++constexpr uint32_t kAlt = 0x400;
++constexpr uint32_t kMaxRoutePoints = 4096;
+ 
+ #pragma pack(push, 4)
+ struct Request {
+@@ -123,6 +155,26 @@ struct Request {
+     uint32_t argument = 0;
+ };
+ 
++struct TeleportTarget {
++    char level[32] = {};
++    float x = 0;
++    float y = 0;
++    float z = 0;
++};
++
++struct RouteHeader {
++    char level[32] = {};
++    uint32_t count = 0;
++    uint32_t unavailable = 0;
++};
++
++struct RoutePoint {
++    uint32_t number = 0;
++    float x = 0;
++    float y = 0;
++    float z = 0;
++};
++
+ struct ResponseHeader {
+     uint32_t magic = kProtocolMagic;
+     uint32_t version = kProtocolVersion;
+@@ -136,6 +188,19 @@ struct ResponseHeader {
+ };
+ #pragma pack(pop)
+ 
++struct NavigationObservation {
++    TeleportTarget position;
++    float up = 0;
++    bool has_trailer = false;
++    uint64_t active_vehicle = 0;
++};
++
++static_assert(sizeof(Request) == 16);
++static_assert(sizeof(TeleportTarget) == 44);
++static_assert(sizeof(HotkeyBindings) == 16);
++static_assert(sizeof(RouteHeader) == 40);
++static_assert(sizeof(RoutePoint) == 16);
++
+ // One pipe per game process, so two games running at once stay separate.
+ inline std::wstring PipeName(uint32_t pid) {
+     return L"\\\\.\\pipe\\srtm-" + std::to_wstring(pid);
